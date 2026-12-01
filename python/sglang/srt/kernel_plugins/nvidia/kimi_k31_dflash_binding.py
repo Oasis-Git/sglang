@@ -46,6 +46,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
+    CorrectorDraftSampler,
     TransformerCorrector,
 )
 from sglang.srt.speculative.dspark_components.dspark_observability import (
@@ -121,6 +122,11 @@ BINDINGS: dict[str, WorkerMember] = {
     ),
     # True on a PD decode server: each round starts the new requests' windows first
     "corrector_cold_start": WorkerMember("_corrector_cold_start", bool),
+    # the corrector's draft sampler (set by init_cuda_graphs before the runtime's
+    # draft_sampler): a runtime may give it another implementation of its scores
+    "corrector_sampler": WorkerMember(
+        "_corrector_sampler", (CorrectorDraftSampler, type(None))
+    ),
     # set by init_attention_backends
     "need_mamba_verify_commit": WorkerMember("_need_mamba_verify_commit", bool),
     # the stock round's helpers
