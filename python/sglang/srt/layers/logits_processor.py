@@ -105,6 +105,16 @@ def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool
     )
 
 
+def apply_logit_scale(
+    logits: torch.Tensor, logit_scale: Optional[float]
+) -> torch.Tensor:
+    """Scale ``logits`` in place by ``logit_scale``. None and 1.0 leave them as they are
+    without launching a kernel (many models pass 1.0 as their default scale)."""
+    if logit_scale is not None and logit_scale != 1.0:
+        logits.mul_(logit_scale)
+    return logits
+
+
 _UNQUANTIZED_LM_HEAD_METHODS = {
     "UnquantizedEmbeddingMethod",
     "UnquantizedLinearMethod",
@@ -551,6 +561,9 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # Set before graph capture by a megakernel binding that computes the target-verify
+        # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
+        self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
@@ -869,9 +882,7 @@ class LogitsProcessor(nn.Module):
             hidden_states, lm_head, logits_metadata.next_token_logits_buffer
         )
         logits = self._compute_lm_head(hidden_states, lm_head, out=out)
-        if self.logit_scale is not None:
-            logits.mul_(self.logit_scale)
-        return logits
+        return apply_logit_scale(logits, self.logit_scale)
 
     def _borrow_shard_logits_buffer(
         self,
@@ -1225,18 +1236,25 @@ class LogitsProcessor(nn.Module):
             if use_logits_buffer and not self.do_tensor_parallel_all_gather
             else None
         )
-        with get_forward().scoped(lora_batch_layout=lora_batch_layout):
-            logits = self._compute_lm_head(
-                hidden_states, lm_head, embedding_bias, out=logits_buffer
-            )
+        logits = None
+        if (
+            self.verify_lm_head is not None
+            and embedding_bias is None
+            and logits_metadata.forward_mode.is_target_verify()
+        ):
+            logits = self.verify_lm_head(hidden_states)
+        if logits is None:
+            with get_forward().scoped(lora_batch_layout=lora_batch_layout):
+                logits = self._compute_lm_head(
+                    hidden_states, lm_head, embedding_bias, out=logits_buffer
+                )
         _trace_e2e_logits("lm_head_returned", logits_shape=tuple(logits.shape))
         if envs.SGLANG_TRACE_LOGITS_E2E_SYNC.get():
             _trace_e2e_logits("post_lm_head_sync_enter")
             torch.cuda.synchronize()
             _trace_e2e_logits("post_lm_head_sync_returned")
 
-        if self.logit_scale is not None:
-            logits.mul_(self.logit_scale)
+        apply_logit_scale(logits, self.logit_scale)
 
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
